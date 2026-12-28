@@ -159,9 +159,17 @@ class FolderMirrorService:
             if self.stop_event.is_set():
                 return
 
+            workers = self.engine.parallel_workers
+            if workers <= 1:
+                threads = "1"
+            elif self.engine.adaptive_threads:
+                threads = f"до {workers}, адаптивно"
+            else:
+                threads = str(workers)
             log.info(
-                "Синхронизация запущена (папок: %d, опрос раз в %.0f c). Ctrl+C — выход.",
-                len(self.cfg.folders), self.cfg.poll_interval,
+                "Синхронизация запущена (папок: %d, опрос раз в %.0f c, потоков: %s). "
+                "Ctrl+C — выход.",
+                len(self.cfg.folders), self.cfg.poll_interval, threads,
             )
             while not self.stop_event.is_set():
                 now = time.monotonic()

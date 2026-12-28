@@ -153,6 +153,8 @@ def cmd_list(args: argparse.Namespace) -> int:
     print(f"Токен: {'задан' if cfg.effective_token() else 'НЕ ЗАДАН'}")
     print(f"Корень на Диске: {cfg.remote_root_clean()}")
     print(f"Политика конфликтов: {cfg.conflict_policy}, удаления: {cfg.sync_deletions}")
+    print(f"Потоки: до {cfg.parallel_workers} "
+          f"(адаптивно: {'да' if cfg.adaptive_threads else 'нет'})")
     print("Папки:")
     for i, m in enumerate(cfg.folders, 1):
         exists = "" if Path(os.path.expanduser(m.local)).is_dir() else "  [НЕТ ЛОКАЛЬНО!]"

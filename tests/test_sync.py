@@ -11,13 +11,19 @@ import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from foldermirror.api import NotFoundError, SyncCancelled
-from foldermirror.config import Config, FolderMapping
+from foldermirror.config import Config, FolderMapping, load_config, save_config
 from foldermirror.state import StateStore
-from foldermirror.sync import SyncEngine, conflict_rel
+from foldermirror.sync import (
+    LARGE_FILE_BYTES,
+    AdaptiveConcurrency,
+    SyncEngine,
+    conflict_rel,
+)
 from foldermirror.watcher import FolderMirrorService
 
 
@@ -315,6 +321,7 @@ class SyncEngineTests(unittest.TestCase):
 
     def test_parallel_uploads_run_concurrently(self):
         self.cfg.parallel_workers = 3
+        self.cfg.adaptive_threads = False
         for i in range(3):
             self.write_local(f"p{i}.txt", b"parallel")
         barrier = threading.Barrier(3, timeout=3)
@@ -332,13 +339,129 @@ class SyncEngineTests(unittest.TestCase):
         for i in range(3):
             self.assertIn(f"{self.base}/p{i}.txt", self.remote.files)
 
+    def test_adaptive_concurrency_controller(self):
+        ctl = AdaptiveConcurrency(4, enabled=True)
+        self.assertEqual(ctl.target, 2)
+        for _ in range(5):
+            ctl.on_finish(0.1, 10)
+        self.assertEqual(ctl.target, 4)
+
+        ctl.on_slow_active()
+        self.assertEqual(ctl.target, 1)
+        for _ in range(5):
+            ctl.on_finish(0.1, 10)
+        self.assertEqual(ctl.target, 4)
+
+        ctl.on_finish(3.0, 10)
+        self.assertEqual(ctl.target, 1)
+        ctl.on_finish(0.1, LARGE_FILE_BYTES)
+        self.assertEqual(ctl.target, 1)
+        # между 1 и 2 секундами окно не меняется
+        ctl.on_finish(0.1, 10)
+        self.assertEqual(ctl.target, 2)
+        ctl.on_finish(1.5, 10)
+        self.assertEqual(ctl.target, 2)
+
+        disabled = AdaptiveConcurrency(4, enabled=False)
+        self.assertEqual(disabled.target, 4)
+        disabled.on_finish(5.0, LARGE_FILE_BYTES * 2)
+        disabled.on_large_file()
+        disabled.on_slow_active()
+        self.assertEqual(disabled.target, 4)
+
+    def test_adaptive_ramps_to_max_for_fast_small_files(self):
+        self.cfg.parallel_workers = 4
+        self.cfg.adaptive_threads = True
+        for i in range(12):
+            self.write_local(f"fast{i}.txt", b"x")
+        lock = threading.Lock()
+        state = {"active": 0, "peak": 0}
+        original_upload = self.remote.upload_file
+
+        def tracking_upload(local_path: Path, remote_path: str) -> None:
+            with lock:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+            time.sleep(0.05)
+            try:
+                original_upload(local_path, remote_path)
+            finally:
+                with lock:
+                    state["active"] -= 1
+
+        self.remote.upload_file = tracking_upload  # type: ignore[method-assign]
+        counts = self.reconcile()
+        self.assertEqual(counts["uploaded"], 12, counts)
+        self.assertEqual(counts["errors"], 0, counts)
+        self.assertEqual(state["peak"], 4, state)
+
+    def test_adaptive_large_file_runs_alone(self):
+        self.cfg.parallel_workers = 4
+        self.cfg.adaptive_threads = True
+        for i in range(4):
+            self.write_local(f"small{i}.txt", b"s" * 10)
+        self.write_local("big.bin", b"B" * 200)
+        lock = threading.Lock()
+        state = {"active": 0, "small_peak": 0, "big_active": []}
+        original_upload = self.remote.upload_file
+
+        def tracking_upload(local_path: Path, remote_path: str) -> None:
+            with lock:
+                state["active"] += 1
+                if local_path.name == "big.bin":
+                    state["big_active"].append(state["active"])
+                else:
+                    state["small_peak"] = max(state["small_peak"], state["active"])
+            time.sleep(0.05)
+            try:
+                original_upload(local_path, remote_path)
+            finally:
+                with lock:
+                    state["active"] -= 1
+
+        self.remote.upload_file = tracking_upload  # type: ignore[method-assign]
+        with patch("foldermirror.sync.LARGE_FILE_BYTES", 100):
+            counts = self.reconcile()
+        self.assertEqual(counts["uploaded"], 5, counts)
+        self.assertEqual(counts["errors"], 0, counts)
+        self.assertGreaterEqual(state["small_peak"], 2, state)
+        self.assertEqual(state["big_active"], [1], state)
+
+    def test_adaptive_parallel_cancel_stops_promptly(self):
+        self.cfg.parallel_workers = 4
+        self.cfg.adaptive_threads = True
+        for i in range(6):
+            self.write_local(f"cancel{i}.txt", b"x")
+        cancel = threading.Event()
+        self.remote.cancel_event = cancel  # type: ignore[attr-defined]
+
+        def cancel_upload(local_path: Path, remote_path: str) -> None:
+            cancel.set()
+            raise SyncCancelled("Синхронизация остановлена")
+
+        self.remote.upload_file = cancel_upload  # type: ignore[method-assign]
+        with self.assertRaises(SyncCancelled):
+            self.reconcile()
+
     def test_parallel_workers_setting_is_clamped(self):
         self.cfg.parallel_workers = 0
         self.assertEqual(self.engine.parallel_workers, 1)
         self.cfg.parallel_workers = 100
         self.assertEqual(self.engine.parallel_workers, 16)
         self.cfg.parallel_workers = "bad"  # type: ignore[assignment]
-        self.assertEqual(self.engine.parallel_workers, 4)
+        self.assertEqual(self.engine.parallel_workers, 8)
+
+    def test_adaptive_settings_default_and_roundtrip(self):
+        cfg = Config()
+        self.assertEqual(cfg.parallel_workers, 8)
+        self.assertTrue(cfg.adaptive_threads)
+        cfg.parallel_workers = 12
+        cfg.adaptive_threads = False
+        path = self.tmp / "config.json"
+        save_config(cfg, path)
+        loaded = load_config(path)
+        self.assertEqual(loaded.parallel_workers, 12)
+        self.assertFalse(loaded.adaptive_threads)
 
     def test_cancel_stops_reconcile_after_current_file(self):
         self.cfg.parallel_workers = 1

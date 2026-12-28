@@ -7,8 +7,9 @@ import logging
 import os
 import shutil
 import threading
-from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
+from collections import Counter, deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +27,41 @@ from .state import StateStore
 log = logging.getLogger(__name__)
 
 CHUNK = 1024 * 256
+LARGE_FILE_BYTES = 8 * 1024 * 1024
+FAST_TASK_SECONDS = 1.0
+SLOW_TASK_SECONDS = 2.0
+
+
+class AdaptiveConcurrency:
+    """Адаптивное окно параллельных операций.
+
+    Включённая адаптация стартует с 2 потоков и повышает окно на 1 после
+    каждой быстрой операции (до max_workers). Большой файл или медленная
+    операция переводят окно в 1, чтобы дать такому файлу всю полосу.
+    """
+
+    def __init__(self, max_workers: int, enabled: bool = True):
+        self.max_workers = max(1, int(max_workers))
+        self.enabled = bool(enabled) and self.max_workers > 1
+        self.target = min(2, self.max_workers) if self.enabled else self.max_workers
+
+    def on_large_file(self) -> None:
+        if self.enabled:
+            self.target = 1
+
+    def on_slow_active(self) -> None:
+        if self.enabled:
+            self.target = 1
+
+    def on_finish(self, duration: float, size: int) -> None:
+        if not self.enabled:
+            return
+        if size >= LARGE_FILE_BYTES or duration >= SLOW_TASK_SECONDS:
+            self.target = 1
+            return
+        if duration <= FAST_TASK_SECONDS:
+            if self.target < self.max_workers:
+                self.target += 1
 
 
 @dataclass
@@ -110,10 +146,26 @@ class SyncEngine:
     @property
     def parallel_workers(self) -> int:
         try:
-            value = int(getattr(self.cfg, "parallel_workers", 4))
+            value = int(getattr(self.cfg, "parallel_workers", 8))
         except (TypeError, ValueError):
-            value = 4
+            value = 8
         return max(1, min(value, 16))
+
+    @property
+    def adaptive_threads(self) -> bool:
+        value = getattr(self.cfg, "adaptive_threads", True)
+        if isinstance(value, str):
+            return value.strip().lower() not in ("0", "false", "no", "off", "")
+        return bool(value)
+
+    @staticmethod
+    def _rel_size(local: LocalFile | None, remote: RemoteFile | None) -> int:
+        size = 0
+        if local is not None:
+            size = max(size, int(local.size))
+        if remote is not None:
+            size = max(size, int(remote.size or 0))
+        return size
 
     # ---------- вспомогательные ----------
     @property
@@ -386,39 +438,80 @@ class SyncEngine:
                     counts["errors"] += 1
                     log.exception("Ошибка синхронизации %s: %s", rel, exc)
         else:
+            adaptive = self.adaptive_threads
+            limiter = AdaptiveConcurrency(workers, enabled=adaptive)
+            pending: deque[tuple[str, int]] = deque(
+                (rel, self._rel_size(local.get(rel), remote.get(rel)))
+                for rel in rels
+            )
+            if adaptive:
+                # Мелкие файлы обрабатываются первыми на высокой параллельности,
+                # крупные — в конце, по одному, получая всю доступную полосу.
+                pending = deque(sorted(pending, key=lambda item: (item[1], item[0])))
             cancelled = False
+            active: dict[Any, tuple[str, float, int]] = {}
             with ThreadPoolExecutor(max_workers=workers,
                                     thread_name_prefix="FolderMirrorSync") as executor:
-                futures = {}
-                for rel in rels:
-                    if self._cancel_event is not None and self._cancel_event.is_set():
-                        cancelled = True
-                        break
-                    fut = executor.submit(self._sync_one_safe, key, base, local_root,
-                                          rel, local, remote, saved)
-                    futures[fut] = rel
-                if not cancelled:
-                    for fut in as_completed(futures):
-                        rel = futures[fut]
-                        try:
-                            action = fut.result()
-                        except SyncCancelled:
+                try:
+                    while pending or active:
+                        if self._cancel_event is not None and self._cancel_event.is_set():
                             cancelled = True
-                            for pending in futures:
-                                pending.cancel()
                             break
-                        except DiskApiError as exc:
-                            counts["errors"] += 1
-                            log.error("Ошибка синхронизации %s: %s", rel, exc)
-                            log.debug("Подробности ошибки %s", rel, exc_info=True)
-                        except Exception as exc:  # noqa: BLE001
-                            counts["errors"] += 1
-                            log.exception("Ошибка синхронизации %s: %s", rel, exc)
-                        else:
-                            counts[action] += 1
-                else:
-                    for pending in futures:
-                        pending.cancel()
+                        now = time.monotonic()
+                        if adaptive and any(
+                            now - started >= SLOW_TASK_SECONDS
+                            for _rel, started, _size in active.values()
+                        ):
+                            # Одна из операций явно затянулась — перестаём
+                            # запускать новые, пока она не получит полосу.
+                            limiter.on_slow_active()
+
+                        while pending and len(active) < limiter.target:
+                            rel, size = pending[0]
+                            if adaptive and size >= LARGE_FILE_BYTES:
+                                limiter.on_large_file()
+                                if active:
+                                    break  # большой файл пойдёт один
+                            pending.popleft()
+                            fut = executor.submit(
+                                self._sync_one_safe, key, base, local_root,
+                                rel, local, remote, saved
+                            )
+                            active[fut] = (rel, time.monotonic(), size)
+                            if adaptive and size >= LARGE_FILE_BYTES:
+                                break
+
+                        if not active:
+                            if not pending:
+                                break
+                            continue
+
+                        done, _ = wait(list(active), timeout=0.1,
+                                       return_when=FIRST_COMPLETED)
+                        for fut in done:
+                            rel, started, size = active.pop(fut)
+                            duration = max(0.0, time.monotonic() - started)
+                            try:
+                                action = fut.result()
+                            except SyncCancelled:
+                                cancelled = True
+                                continue
+                            except DiskApiError as exc:
+                                counts["errors"] += 1
+                                log.error("Ошибка синхронизации %s: %s", rel, exc)
+                                log.debug("Подробности ошибки %s", rel, exc_info=True)
+                            except Exception as exc:  # noqa: BLE001
+                                counts["errors"] += 1
+                                log.exception("Ошибка синхронизации %s: %s", rel, exc)
+                            else:
+                                counts[action] += 1
+                            limiter.on_finish(duration, size)
+                        if cancelled:
+                            break
+                finally:
+                    if cancelled:
+                        for fut in active:
+                            fut.cancel()
             if cancelled:
                 raise SyncCancelled("Синхронизация остановлена")
 

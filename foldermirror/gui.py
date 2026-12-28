@@ -185,8 +185,8 @@ class FolderMirrorApp:
         self._log_line_count = 0
 
         self.root.title(f"FolderMirror {__version__}")
-        self.root.geometry("800x790")
-        self.root.minsize(720, 640)
+        self.root.geometry("840x900")
+        self.root.minsize(740, 700)
         self._icon_photo: Any = None
         self.startup_error = ""
 
@@ -200,6 +200,12 @@ class FolderMirrorApp:
         self.token_var = tk.StringVar(value=(self.cfg.effective_token() if self.cfg else ""))
         self.minimize_var = tk.BooleanVar(
             value=(self.cfg.minimize_on_start if self.cfg else True)
+        )
+        self.parallel_var = tk.StringVar(
+            value=str(self.cfg.parallel_workers if self.cfg else Config().parallel_workers)
+        )
+        self.adaptive_var = tk.BooleanVar(
+            value=(self.cfg.adaptive_threads if self.cfg else True)
         )
         self.show_token_var = tk.BooleanVar(value=False)
 
@@ -359,14 +365,33 @@ class FolderMirrorApp:
         ).pack(side="left", padx=8)
         self._refresh_folders_list()
 
-        # Настройки запуска
-        opts = ttk.Frame(container)
+        # Настройки
+        opts = ttk.LabelFrame(container, text="Настройки", padding=10)
         opts.pack(fill="x", pady=(10, 0))
         ttk.Checkbutton(
             opts,
             text="При запуске сразу начинать синхронизацию и сворачивать окно в трей",
             variable=self.minimize_var,
         ).pack(anchor="w")
+        threads_row = ttk.Frame(opts)
+        threads_row.pack(fill="x", pady=(6, 0))
+        ttk.Label(threads_row, text="Максимум потоков:").pack(side="left")
+        self.parallel_spin = tk.Spinbox(
+            threads_row, from_=1, to=16, width=4, justify="center",
+            textvariable=self.parallel_var,
+        )
+        self.parallel_spin.pack(side="left", padx=(6, 14))
+        ttk.Checkbutton(
+            threads_row,
+            text="Адаптивно: быстро — до максимума, большой или медленный файл — 1 поток",
+            variable=self.adaptive_var,
+        ).pack(side="left")
+        ttk.Label(
+            opts,
+            text="В адаптивном режиме мелкие файлы идут параллельно; файлы больше 8 МБ "
+                 "и медленные операции выполняются по одному, получая всю скорость соединения.",
+            style="Sub.TLabel", justify="left", wraplength=740,
+        ).pack(anchor="w", pady=(4, 0))
 
         # Кнопки действий
         actions = ttk.Frame(container)
@@ -828,6 +853,14 @@ class FolderMirrorApp:
         base.token = self.token_var.get().strip()
         base.folders = list(self.folders)
         base.minimize_on_start = bool(self.minimize_var.get())
+        try:
+            workers = int(str(self.parallel_var.get()).strip())
+        except (TypeError, ValueError):
+            workers = Config().parallel_workers
+        workers = max(1, min(16, workers))
+        self.parallel_var.set(str(workers))
+        base.parallel_workers = workers
+        base.adaptive_threads = bool(self.adaptive_var.get())
         return base
 
     def _persist_current(self) -> None:
