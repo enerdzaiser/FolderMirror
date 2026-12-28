@@ -12,6 +12,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from .status import SyncStatus
+
 log = logging.getLogger(__name__)
 
 API_BASE = "https://cloud-api.yandex.net/v1/disk"
@@ -80,6 +82,7 @@ class YandexDiskClient:
         self.max_retries = max_retries
         self.timeout = timeout
         self.cancel_event: threading.Event | None = None
+        self.status: SyncStatus | None = None
 
     def _sleep(self, delay: float) -> None:
         """Пауза между повторами с проверкой отмены синхронизации."""
@@ -89,6 +92,16 @@ class YandexDiskClient:
                 raise SyncCancelled("Синхронизация остановлена")
         else:
             time.sleep(delay)
+
+    def _retry_wait(self, delay: float, text: str) -> None:
+        """Пауза перед повтором с отображением причины в статусе."""
+        if self.status is not None:
+            self.status.update(reason=text)
+        try:
+            self._sleep(delay)
+        finally:
+            if self.status is not None and self.status.snapshot().reason == text:
+                self.status.update(reason="")
 
     def _check_cancelled(self) -> None:
         ev = self.cancel_event
@@ -130,7 +143,7 @@ class YandexDiskClient:
                 if exc.code in RETRY_STATUSES and attempt < max_retries:
                     delay = float(exc.headers.get("Retry-After", 0) or 0) or min(2 ** attempt, 30)
                     log.warning("HTTP %s от %s, повтор через %.1f c", exc.code, url, delay)
-                    self._sleep(delay)
+                    self._retry_wait(delay, f"HTTP {exc.code} от API, повтор через {delay:.1f} с")
                     continue
                 msg = _parse_error(body)
                 if exc.code == 404:
@@ -141,7 +154,9 @@ class YandexDiskClient:
                 if attempt < max_retries:
                     delay = min(2 ** attempt, 30)
                     log.warning("Сетевая ошибка (%s), повтор через %.1f c", exc, delay)
-                    self._sleep(delay)
+                    self._retry_wait(
+                        delay, f"сетевая ошибка, повтор через {delay:.1f} с ({exc})"
+                    )
                     continue
                 raise
         assert last_exc is not None
@@ -295,7 +310,9 @@ class YandexDiskClient:
                     delay = min(2 ** attempt, 20)
                     log.warning("Загрузка %s не удалась (%s), повтор через %.1f c",
                                 remote_path, exc, delay)
-                    self._sleep(delay)
+                    self._retry_wait(
+                        delay, f"ошибка загрузки, повтор через {delay:.1f} с ({exc})"
+                    )
                 else:
                     raise
         assert last_exc is not None
@@ -353,7 +370,9 @@ class YandexDiskClient:
                     delay = min(2 ** attempt, 20)
                     log.warning("Скачивание %s не удалось (%s), повтор через %.1f c",
                                 remote_path, exc, delay)
-                    self._sleep(delay)
+                    self._retry_wait(
+                        delay, f"ошибка скачивания, повтор через {delay:.1f} с ({exc})"
+                    )
                 else:
                     raise
         assert last_exc is not None

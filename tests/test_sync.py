@@ -19,7 +19,9 @@ from foldermirror.api import NotFoundError, SyncCancelled
 from foldermirror.config import Config, FolderMapping, load_config, save_config
 from foldermirror.state import StateStore
 from foldermirror.sync import (
+    FAST_TASK_SECONDS,
     LARGE_FILE_BYTES,
+    SLOW_TASK_SECONDS,
     AdaptiveConcurrency,
     SyncEngine,
     conflict_rel,
@@ -222,9 +224,9 @@ class SyncEngineTests(unittest.TestCase):
 
     def test_conflict_local_wins_creates_copy(self):
         self.cfg.conflict_policy = "local"
-        p = self.write_local("a.txt", b"local v1")
+        self.write_local("a.txt", b"local v1")
         self.reconcile()
-        self.write_local("a.txt", b"local v2")
+        self.write_local("a.txt", b"local v2", mtime=time.time() + 100)
         self.remote.put_remote(f"{self.base}/a.txt", b"remote v2")
         counts = self.reconcile()
         self.assertEqual(counts["conflict_local"], 1)
@@ -241,7 +243,7 @@ class SyncEngineTests(unittest.TestCase):
         self.cfg.conflict_policy = "remote"
         self.write_local("a.txt", b"local v1")
         self.reconcile()
-        self.write_local("a.txt", b"local v2")
+        self.write_local("a.txt", b"local v2", mtime=time.time() + 100)
         self.remote.put_remote(f"{self.base}/a.txt", b"remote v2")
         counts = self.reconcile()
         self.assertEqual(counts["conflict_remote"], 1)
@@ -340,6 +342,10 @@ class SyncEngineTests(unittest.TestCase):
             self.assertIn(f"{self.base}/p{i}.txt", self.remote.files)
 
     def test_adaptive_concurrency_controller(self):
+        self.assertEqual(LARGE_FILE_BYTES, 50 * 1024 * 1024)
+        self.assertEqual(SLOW_TASK_SECONDS, 10.0)
+        self.assertEqual(FAST_TASK_SECONDS, 2.0)
+
         ctl = AdaptiveConcurrency(4, enabled=True)
         self.assertEqual(ctl.target, 2)
         for _ in range(5):
@@ -348,23 +354,29 @@ class SyncEngineTests(unittest.TestCase):
 
         ctl.on_slow_active()
         self.assertEqual(ctl.target, 1)
-        for _ in range(5):
-            ctl.on_finish(0.1, 10)
-        self.assertEqual(ctl.target, 4)
-
-        ctl.on_finish(3.0, 10)
+        self.assertEqual(ctl.on_finish(0.1, 10), None)
+        self.assertEqual(ctl.target, 2)
+        # граница быстрой операции: 2 с ещё повышает окно
+        ctl.on_finish(2.0, 10)
+        self.assertEqual(ctl.target, 3)
+        # между 2 и 10 секундами окно не растёт и не падает
+        ctl.on_finish(2.5, 10)
+        self.assertEqual(ctl.target, 3)
+        ctl.on_finish(10.0, 10)
+        self.assertEqual(ctl.target, 3)
+        # дольше 10 секунд — снижаем окно до 1
+        ctl.on_finish(10.1, 10)
         self.assertEqual(ctl.target, 1)
+        # ровно 50 МБ — ещё не большой файл, быстрое завершение поднимает окно
         ctl.on_finish(0.1, LARGE_FILE_BYTES)
+        self.assertEqual(ctl.target, 2)
+        # больше 50 МБ — окно 1
+        ctl.on_finish(0.1, LARGE_FILE_BYTES + 1)
         self.assertEqual(ctl.target, 1)
-        # между 1 и 2 секундами окно не меняется
-        ctl.on_finish(0.1, 10)
-        self.assertEqual(ctl.target, 2)
-        ctl.on_finish(1.5, 10)
-        self.assertEqual(ctl.target, 2)
 
         disabled = AdaptiveConcurrency(4, enabled=False)
         self.assertEqual(disabled.target, 4)
-        disabled.on_finish(5.0, LARGE_FILE_BYTES * 2)
+        disabled.on_finish(15.0, LARGE_FILE_BYTES * 2)
         disabled.on_large_file()
         disabled.on_slow_active()
         self.assertEqual(disabled.target, 4)
@@ -483,6 +495,65 @@ class SyncEngineTests(unittest.TestCase):
         self.assertIs(self.remote.cancel_event, service.stop_event)
         service.request_stop()
         self.assertTrue(service.stop_event.is_set())
+
+    def test_integrity_check_logs_and_status_counts(self):
+        self.write_local("same.txt", b"same")
+        self.remote.put_remote(f"{self.base}/same.txt", b"same")
+        with self.assertLogs("foldermirror.sync", level="INFO") as logs:
+            counts = self.reconcile()
+        self.assertEqual(counts["errors"], 0)
+        self.assertEqual(counts["none"], 1)
+        text = "\n".join(logs.output)
+        self.assertIn("Проверка целостности: same.txt — MD5 совпадает", text)
+        self.assertIn("Проверка целостности [", text)
+        snap = self.engine.status.snapshot()
+        self.assertEqual(snap.phase, "reconcile_done")
+        self.assertEqual(snap.checked_md5, 1)
+        self.assertEqual(snap.md5_mismatches, 0)
+
+        # Повторный проход без изменений сверяет метаданные и пишет сводку.
+        with self.assertLogs("foldermirror.sync", level="INFO") as logs2:
+            counts2 = self.reconcile()
+        self.assertEqual(counts2["none"], 1)
+        text2 = "\n".join(logs2.output)
+        self.assertIn("по метаданным 1, по MD5 0, расхождений 0", text2)
+        self.assertEqual(self.engine.status.snapshot().checked_meta, 1)
+
+    def test_download_md5_mismatch_is_reported_and_file_removed(self):
+        self.remote.put_remote(f"{self.base}/bad.txt", b"good")
+
+        def corrupt_download(remote_path: str, local_path: Path) -> None:
+            local_path = Path(local_path)
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            local_path.write_bytes(b"BAD!")  # тот же размер, другой MD5
+
+        self.remote.download_file = corrupt_download  # type: ignore[method-assign]
+        with self.assertLogs("foldermirror.sync", level="INFO") as logs:
+            counts = self.reconcile()
+        self.assertEqual(counts["errors"], 1)
+        self.assertFalse((self.local_root / "bad.txt").exists())
+        text = "\n".join(logs.output)
+        self.assertIn("MD5 скачанного файла НЕ совпадает", text)
+        snap = self.engine.status.snapshot()
+        self.assertEqual(snap.checked_md5, 1)
+        self.assertEqual(snap.md5_mismatches, 1)
+
+    def test_service_idle_status_explains_waiting_and_debounce(self):
+        service = FolderMirrorService(self.cfg, self.engine)
+        service._last_poll[0] = time.monotonic()
+        service._watchdog_active = True
+        service._idle_status(time.monotonic())
+        wait_snap = service.status.snapshot()
+        self.assertEqual(wait_snap.phase, "waiting")
+        self.assertEqual(wait_snap.active_threads, 0)
+        self.assertIn("следующий плановый опрос", wait_snap.reason)
+        self.assertIn("watchdog включено", wait_snap.reason)
+
+        service.notify_local_change(0)
+        service._idle_status(time.monotonic())
+        deb_snap = service.status.snapshot()
+        self.assertEqual(deb_snap.phase, "debounce")
+        self.assertIn("синхронизация начнётся через", deb_snap.reason)
 
     def test_conflict_rel_name(self):
         self.assertEqual(conflict_rel("dir/note.txt", datetime(2026, 5, 6, 7, 8, 9)),

@@ -39,6 +39,7 @@ from .oauth import (
     callback_redirect_uri,
 )
 from .state import StateStore
+from .status import StatusSnapshot, build_status_view
 from .sync import SyncEngine
 from .watcher import FolderMirrorService
 
@@ -94,6 +95,12 @@ class SyncController:
         state = StateStore(resolve_path(cfg.state_file, self.config_path.parent))
         engine = SyncEngine(cfg, client, state)
         service = FolderMirrorService(cfg, engine)
+        service.status.update(
+            phase="starting", activity="Запуск синхронизации",
+            reason="подготовка к первой сверке", folder="",
+            active_threads=0, target_threads=0, active_uploads=0,
+            active_downloads=0, active_deletes=0,
+        )
         thread = threading.Thread(
             target=self._run, args=(service, state), name="FolderMirrorSync", daemon=True
         )
@@ -107,14 +114,26 @@ class SyncController:
     def _run(service: FolderMirrorService, state: StateStore) -> None:
         try:
             service.run_forever()
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             logger.exception("Сбой цикла синхронизации")
+            service.status.update(
+                phase="error", activity="Сбой цикла синхронизации",
+                reason=str(exc), active_threads=0, target_threads=0,
+                active_uploads=0, active_downloads=0, active_deletes=0,
+            )
         finally:
             try:
                 state.close()
             except Exception:  # noqa: BLE001
                 pass
             logger.info("Служба синхронизации остановлена")
+
+    def status_snapshot(self) -> StatusSnapshot | None:
+        with self._lock:
+            service = self._service
+        if service is None:
+            return None
+        return service.status.snapshot()
 
     def request_stop(self) -> None:
         """Быстро подать сигнал остановки (не блокирует интерфейс)."""
@@ -181,12 +200,15 @@ class FolderMirrorApp:
         self._busy = False
         self._wizard_busy = False
         self._stopping = False
+        self._stopped_by_user = False
         self._tray_hide_notified = False
         self._log_line_count = 0
+        self._last_status_key: tuple | None = None
+        self._last_snapshot: StatusSnapshot | None = None
 
         self.root.title(f"FolderMirror {__version__}")
-        self.root.geometry("840x900")
-        self.root.minsize(740, 700)
+        self.root.geometry("860x950")
+        self.root.minsize(760, 720)
         self._icon_photo: Any = None
         self.startup_error = ""
 
@@ -284,7 +306,7 @@ class FolderMirrorApp:
         header = ttk.Frame(container)
         header.pack(fill="x")
         ttk.Label(header, text="FolderMirror", style="Title.TLabel").pack(side="left")
-        self.status_label = ttk.Label(header, text="", font=("Segoe UI", 10))
+        self.status_label = ttk.Label(header, text="", font=("Segoe UI", 10, "bold"))
         self.status_label.pack(side="right")
         ttk.Label(
             container,
@@ -388,9 +410,9 @@ class FolderMirrorApp:
         ).pack(side="left")
         ttk.Label(
             opts,
-            text="В адаптивном режиме мелкие файлы идут параллельно; файлы больше 8 МБ "
-                 "и медленные операции выполняются по одному, получая всю скорость соединения.",
-            style="Sub.TLabel", justify="left", wraplength=740,
+            text="В адаптивном режиме мелкие файлы идут параллельно; файлы больше 50 МБ "
+                 "и операции дольше 10 секунд выполняются по одному, получая всю скорость соединения.",
+            style="Sub.TLabel", justify="left", wraplength=780,
         ).pack(anchor="w", pady=(4, 0))
 
         # Кнопки действий
@@ -408,13 +430,25 @@ class FolderMirrorApp:
         self.quit_btn = ttk.Button(actions, text="Выход", command=self._do_quit)
         self.quit_btn.pack(side="right")
 
+        # Текущий статус: что происходит, потоки и причина простоя
+        status_frame = ttk.LabelFrame(container, text="Текущий статус", padding=(10, 6))
+        status_frame.pack(fill="x", pady=(10, 0))
+        self.activity_label = ttk.Label(
+            status_frame, text="", font=("Segoe UI", 10, "bold")
+        )
+        self.activity_label.pack(anchor="w")
+        self.status_detail_label = ttk.Label(
+            status_frame, text="", style="Sub.TLabel", justify="left", wraplength=790
+        )
+        self.status_detail_label.pack(anchor="w", pady=(2, 0))
+
         # Журнал
         log_frame = ttk.LabelFrame(container, text="Журнал", padding=8)
         log_frame.pack(fill="both", expand=True, pady=(10, 0))
         log_row = ttk.Frame(log_frame)
         log_row.pack(fill="both", expand=True)
         self.log_text = tk.Text(
-            log_row, height=8, state="disabled", wrap="word", font=("Consolas", 9),
+            log_row, height=6, state="disabled", wrap="word", font=("Consolas", 9),
             background="#fbfbfb", relief="flat",
         )
         self.log_text.pack(side="left", fill="both", expand=True)
@@ -514,25 +548,42 @@ class FolderMirrorApp:
 
     def _update_status_ui(self, force: bool = False) -> None:
         running = self.controller.running
-        if force or running != self._last_running_ui:
-            self._last_running_ui = running
-            if running:
-                self.status_label.configure(text="● Синхронизация работает", foreground="#15803d")
-            else:
-                self.status_label.configure(
-                    text="○ Синхронизация не запущена", foreground="#b45309"
-                )
-            self.stop_btn.configure(
-                state="normal" if running and not self._stopping else "disabled"
-            )
-            if self.tray_icon is not None:
-                try:
+        snap = self.controller.status_snapshot()
+        if snap is not None:
+            self._last_snapshot = snap
+        elif not running:
+            snap = self._last_snapshot
+        view = build_status_view(
+            running, snap, stopping=self._stopping,
+            stopped_by_user=self._stopped_by_user,
+        )
+        key = (
+            running, self._stopping, self._stopped_by_user,
+            view.header, view.color, view.activity, view.detail,
+        )
+        if not force and key == self._last_status_key:
+            return
+        self._last_status_key = key
+        self._last_running_ui = running
+        self.status_label.configure(text=view.header, foreground=view.color)
+        self.activity_label.configure(text=view.activity)
+        self.status_detail_label.configure(text=view.detail)
+        self.stop_btn.configure(
+            state="normal" if running and not self._stopping else "disabled"
+        )
+        if self.tray_icon is not None:
+            try:
+                if running:
+                    short = view.activity
+                    if len(short) > 70:
+                        short = short[:67] + "…"
+                    self.tray_icon.title = f"FolderMirror — {short}"
+                else:
                     self.tray_icon.title = (
-                        "FolderMirror — синхронизация работает" if running
-                        else "FolderMirror — синхронизация не запущена"
+                        "FolderMirror — синхронизация не запущена"
                     )
-                except Exception:  # noqa: BLE001
-                    pass
+            except Exception:  # noqa: BLE001
+                pass
 
     def _set_busy(self, busy: bool, button_text: str | None = None) -> None:
         self._busy = busy
@@ -968,6 +1019,9 @@ class FolderMirrorApp:
                 messagebox.showerror("FolderMirror", f"Не удалось запустить синхронизацию:\n{exc}")
             self._update_status_ui(force=True)
             return
+        self._stopping = False
+        self._stopped_by_user = False
+        self._last_snapshot = None
         self._update_status_ui(force=True)
         if minimize:
             self.root.withdraw()
@@ -985,6 +1039,7 @@ class FolderMirrorApp:
         if self._stopping:
             return
         self._stopping = True
+        self._stopped_by_user = True
         self.logger.info("Останавливаю синхронизацию…")
         self.stop_btn.configure(state="disabled")
         self.status_label.configure(

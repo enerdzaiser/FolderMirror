@@ -23,21 +23,27 @@ from .api import (
 )
 from .config import Config, FolderMapping
 from .state import StateStore
+from .status import SyncStatus
 
 log = logging.getLogger(__name__)
 
 CHUNK = 1024 * 256
-LARGE_FILE_BYTES = 8 * 1024 * 1024
-FAST_TASK_SECONDS = 1.0
-SLOW_TASK_SECONDS = 2.0
+LARGE_FILE_BYTES = 50 * 1024 * 1024
+FAST_TASK_SECONDS = 2.0
+SLOW_TASK_SECONDS = 10.0
+
+
+class IntegrityError(Exception):
+    """Скачанный файл не прошёл проверку целостности."""
 
 
 class AdaptiveConcurrency:
     """Адаптивное окно параллельных операций.
 
     Включённая адаптация стартует с 2 потоков и повышает окно на 1 после
-    каждой быстрой операции (до max_workers). Большой файл или медленная
-    операция переводят окно в 1, чтобы дать такому файлу всю полосу.
+    каждой быстрой операции (до 2 секунд, не выше max_workers). Файл больше
+    50 МБ или операция дольше 10 секунд переводят окно в 1, чтобы дать
+    большому файлу всю полосу.
     """
 
     def __init__(self, max_workers: int, enabled: bool = True):
@@ -56,7 +62,7 @@ class AdaptiveConcurrency:
     def on_finish(self, duration: float, size: int) -> None:
         if not self.enabled:
             return
-        if size >= LARGE_FILE_BYTES or duration >= SLOW_TASK_SECONDS:
+        if size > LARGE_FILE_BYTES or duration > SLOW_TASK_SECONDS:
             self.target = 1
             return
         if duration <= FAST_TASK_SECONDS:
@@ -136,6 +142,9 @@ class SyncEngine:
         self._max_upload_override = max_upload_mb
         self._ensured_dirs: set[str] = set()
         self._dir_lock = threading.RLock()
+        self.status = SyncStatus(
+            max_threads=self.parallel_workers, adaptive=self.adaptive_threads
+        )
 
     @property
     def max_upload_mb(self) -> float:
@@ -296,50 +305,136 @@ class SyncEngine:
         remote_path = f"{base}/{local.rel}"
         md5 = local_md5 or md5_file(local.path, self._cancel_event)
         self._ensure_remote_parent(base, local.rel)
+        self.status.op_started("upload")
         try:
-            self.client.upload_file(local.path, remote_path)
-        except DiskApiError as exc:
-            if exc.status != 409 or not _looks_like_path_missing(exc):
-                raise
-            # Кэш папок устарел (например, папку удалили на Диске) — создаём заново.
-            with self._dir_lock:
-                self._forget_dirs(base)
-                self._ensure_remote_parent(base, local.rel)
-            self.client.upload_file(local.path, remote_path)
+            try:
+                self.client.upload_file(local.path, remote_path)
+            except DiskApiError as exc:
+                if exc.status != 409 or not _looks_like_path_missing(exc):
+                    raise
+                # Кэш папок устарел (например, папку удалили на Диске) — создаём заново.
+                with self._dir_lock:
+                    self._forget_dirs(base)
+                    self._ensure_remote_parent(base, local.rel)
+                self.client.upload_file(local.path, remote_path)
+        finally:
+            self.status.op_finished("upload")
         # MD5 загруженного файла совпадает с локальным, поэтому лишний
-        # запрос метаданных после каждой загрузки не нужен.
+        # запрос метаданных после каждой загрузки не нужен. Целостность
+        # загруженной копии подтвердится при следующей сверке с Диском.
         self._record(key, local.rel, local.path, md5, None, md5)
-        log.info("Загружено на Диск: %s", local.rel)
+        log.info("Загружено на Диск: %s (MD5 %s)", local.rel, md5)
         return True
 
     def _pull(self, key: str, base: str, local_root: Path, rel: str,
               remote: RemoteFile) -> None:
         target = local_root / Path(rel)
-        self.client.download_file(f"{base}/{rel}", target)
-        self._record(key, rel, target, remote.md5, remote.modified)
+        self.status.op_started("download")
+        try:
+            self.client.download_file(f"{base}/{rel}", target)
+        finally:
+            self.status.op_finished("download")
+        local_md5 = md5_file(target, self._cancel_event)
+        if remote.md5:
+            expected = remote.md5.lower()
+            actual = (local_md5 or "").lower()
+            if actual != expected:
+                self.status.add_integrity(md5=1, mismatch=1)
+                log.error(
+                    "Проверка целостности: %s — MD5 скачанного файла НЕ совпадает "
+                    "(ожидался %s, получен %s)",
+                    rel, expected, actual or "н/д",
+                )
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+                raise IntegrityError(f"скачанный файл {rel} повреждён (MD5 не совпадает)")
+            self.status.add_integrity(md5=1)
+            log.info("Проверка целостности: %s — MD5 скачанного файла совпадает", rel)
+        else:
+            actual_size = target.stat().st_size if target.exists() else -1
+            if remote.size and actual_size != remote.size:
+                self.status.add_integrity(meta=1, mismatch=1)
+                log.error(
+                    "Проверка целостности: %s — размер скачанного файла НЕ совпадает "
+                    "(ожидался %d, получен %d)",
+                    rel, remote.size, actual_size,
+                )
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+                raise IntegrityError(
+                    f"скачанный файл {rel} повреждён (размер не совпадает)"
+                )
+            self.status.add_integrity(meta=1)
+            if remote.size:
+                log.info(
+                    "Проверка целостности: %s — MD5 с Диска не указан, "
+                    "размер скачанного файла совпадает",
+                    rel,
+                )
+            else:
+                log.info(
+                    "Проверка целостности: %s — MD5 и размер с Диска не указаны, "
+                    "проверка недоступна",
+                    rel,
+                )
+        self._record(key, rel, target, remote.md5 or local_md5, remote.modified, local_md5)
         log.info("Скачано с Диска: %s", rel)
 
     def _delete_local(self, key: str, local_root: Path, rel: str) -> None:
         target = local_root / Path(rel)
+        self.status.op_started("delete")
         try:
-            target.unlink()
-            log.info("Удалён локально: %s", rel)
-        except FileNotFoundError:
-            pass
-        self.state.delete(key, rel)
+            try:
+                target.unlink()
+                log.info("Удалён локально: %s", rel)
+            except FileNotFoundError:
+                pass
+            self.state.delete(key, rel)
+        finally:
+            self.status.op_finished("delete")
 
     def _delete_remote(self, key: str, base: str, rel: str) -> None:
-        self.client.delete(f"{base}/{rel}")
-        self.state.delete(key, rel)
-        log.info("Удалён на Диске: %s", rel)
+        self.status.op_started("delete")
+        try:
+            self.client.delete(f"{base}/{rel}")
+            self.state.delete(key, rel)
+            log.info("Удалён на Диске: %s", rel)
+        finally:
+            self.status.op_finished("delete")
 
     # ---------- сравнение ----------
     def _same_content(self, local: LocalFile, remote: RemoteFile) -> bool:
         if local.size != remote.size:
+            self.status.add_integrity(meta=1, mismatch=1)
+            log.info(
+                "Проверка целостности: %s — размеры различаются "
+                "(локально %d, на Диске %d)",
+                local.rel, local.size, remote.size,
+            )
             return False
         if not remote.md5:
+            self.status.add_integrity(meta=1, mismatch=1)
+            log.info(
+                "Проверка целостности: %s — MD5 с Диска не указан, "
+                "подтвердить целостность нельзя",
+                local.rel,
+            )
             return False
-        return md5_file(local.path, self._cancel_event) == remote.md5.lower()
+        local_md5 = md5_file(local.path, self._cancel_event)
+        same = local_md5 is not None and local_md5.lower() == remote.md5.lower()
+        self.status.add_integrity(md5=1, mismatch=0 if same else 1)
+        if same:
+            log.info("Проверка целостности: %s — MD5 совпадает", local.rel)
+        else:
+            log.info(
+                "Проверка целостности: %s — MD5 не совпадает (локально %s, на Диске %s)",
+                local.rel, local_md5 or "н/д", remote.md5,
+            )
+        return same
 
     @staticmethod
     def _remote_changed(remote: RemoteFile, st: dict[str, Any]) -> bool:
@@ -403,43 +498,73 @@ class SyncEngine:
     def _sync_one_safe(self, key: str, base: str, local_root: Path, rel: str,
                        local: dict[str, LocalFile], remote: dict[str, RemoteFile],
                        saved: dict[str, dict[str, Any]]) -> str:
-        return self._sync_one(key, base, local_root, rel,
-                              local.get(rel), remote.get(rel), saved.get(rel))
+        self.status.task_started()
+        try:
+            return self._sync_one(key, base, local_root, rel,
+                                  local.get(rel), remote.get(rel), saved.get(rel))
+        finally:
+            self.status.task_finished()
 
     def reconcile(self, m: FolderMapping) -> Counter:
         local_root = Path(os.path.abspath(os.path.expanduser(m.local)))
         base = self._remote_base(m)
         key = self.mapping_key(m)
         counts: Counter = Counter()
+        workers = self.parallel_workers
+        adaptive = self.adaptive_threads
 
+        self.status.update(
+            phase="scanning_local", activity="Сканирую локальные файлы",
+            reason="", folder=str(local_root), active_threads=0,
+            target_threads=0, max_threads=workers, adaptive=adaptive,
+            active_uploads=0, active_downloads=0, active_deletes=0,
+            files_done=0, files_total=0, checked_meta=0, checked_md5=0,
+            md5_mismatches=0,
+        )
         with self._dir_lock:
             self._forget_dirs(base)
         local = self._scan_local(local_root)
+        self.status.update(
+            phase="scanning_remote",
+            activity="Получаю список файлов с Диска",
+        )
         remote = self._scan_remote(base)
         saved = self.state.all_for(key)
         rels = sorted(set(local) | set(remote) | set(saved))
-        workers = self.parallel_workers
+        sequential = workers <= 1 or len(rels) <= 1
+        self.status.update(
+            phase="syncing" if rels else "reconcile_done",
+            activity="Проверка целостности и сверка файлов",
+            reason="", files_total=len(rels), files_done=0,
+            target_threads=1 if rels and sequential else 0,
+        )
 
-        if workers <= 1 or len(rels) <= 1:
+        if sequential:
             for rel in rels:
                 self._check_cancelled()
                 try:
-                    action = self._sync_one(key, base, local_root, rel,
-                                            local.get(rel), remote.get(rel),
-                                            saved.get(rel))
+                    action = self._sync_one_safe(
+                        key, base, local_root, rel, local, remote, saved
+                    )
                     counts[action] += 1
+                    self.status.file_done()
                 except SyncCancelled:
                     raise
+                except IntegrityError:
+                    counts["errors"] += 1
+                    self.status.file_done()
                 except DiskApiError as exc:
                     counts["errors"] += 1
+                    self.status.file_done()
                     log.error("Ошибка синхронизации %s: %s", rel, exc)
                     log.debug("Подробности ошибки %s", rel, exc_info=True)
                 except Exception as exc:  # noqa: BLE001 - один файл не должен ронять проход
                     counts["errors"] += 1
+                    self.status.file_done()
                     log.exception("Ошибка синхронизации %s: %s", rel, exc)
         else:
-            adaptive = self.adaptive_threads
             limiter = AdaptiveConcurrency(workers, enabled=adaptive)
+            self.status.update(target_threads=limiter.target)
             pending: deque[tuple[str, int]] = deque(
                 (rel, self._rel_size(local.get(rel), remote.get(rel)))
                 for rel in rels
@@ -449,6 +574,7 @@ class SyncEngine:
                 # крупные — в конце, по одному, получая всю доступную полосу.
                 pending = deque(sorted(pending, key=lambda item: (item[1], item[0])))
             cancelled = False
+            last_target = limiter.target
             active: dict[Any, tuple[str, float, int]] = {}
             with ThreadPoolExecutor(max_workers=workers,
                                     thread_name_prefix="FolderMirrorSync") as executor:
@@ -459,7 +585,7 @@ class SyncEngine:
                             break
                         now = time.monotonic()
                         if adaptive and any(
-                            now - started >= SLOW_TASK_SECONDS
+                            now - started > SLOW_TASK_SECONDS
                             for _rel, started, _size in active.values()
                         ):
                             # Одна из операций явно затянулась — перестаём
@@ -468,7 +594,7 @@ class SyncEngine:
 
                         while pending and len(active) < limiter.target:
                             rel, size = pending[0]
-                            if adaptive and size >= LARGE_FILE_BYTES:
+                            if adaptive and size > LARGE_FILE_BYTES:
                                 limiter.on_large_file()
                                 if active:
                                     break  # большой файл пойдёт один
@@ -478,8 +604,12 @@ class SyncEngine:
                                 rel, local, remote, saved
                             )
                             active[fut] = (rel, time.monotonic(), size)
-                            if adaptive and size >= LARGE_FILE_BYTES:
+                            if adaptive and size > LARGE_FILE_BYTES:
                                 break
+
+                        if limiter.target != last_target:
+                            last_target = limiter.target
+                            self.status.update(target_threads=last_target)
 
                         if not active:
                             if not pending:
@@ -496,15 +626,21 @@ class SyncEngine:
                             except SyncCancelled:
                                 cancelled = True
                                 continue
+                            except IntegrityError:
+                                counts["errors"] += 1
+                                self.status.file_done()
                             except DiskApiError as exc:
                                 counts["errors"] += 1
+                                self.status.file_done()
                                 log.error("Ошибка синхронизации %s: %s", rel, exc)
                                 log.debug("Подробности ошибки %s", rel, exc_info=True)
                             except Exception as exc:  # noqa: BLE001
                                 counts["errors"] += 1
+                                self.status.file_done()
                                 log.exception("Ошибка синхронизации %s: %s", rel, exc)
                             else:
                                 counts[action] += 1
+                                self.status.file_done()
                             limiter.on_finish(duration, size)
                         if cancelled:
                             break
@@ -515,8 +651,13 @@ class SyncEngine:
             if cancelled:
                 raise SyncCancelled("Синхронизация остановлена")
 
-        if any(counts[k] for k in ("uploaded", "downloaded", "deleted_local",
-                                   "deleted_remote", "conflict_local", "conflict_remote")):
+        snap = self.status.snapshot()
+        action_keys = (
+            "uploaded", "downloaded", "deleted_local", "deleted_remote",
+            "conflict_local", "conflict_remote",
+        )
+        has_changes = any(counts[k] for k in action_keys)
+        if has_changes or counts["errors"]:
             log.info(
                 "Папка %s: загружено %d, скачано %d, удалено(лок./Диск) %d/%d, "
                 "конфликты %d, ошибки %d",
@@ -524,6 +665,24 @@ class SyncEngine:
                 counts["deleted_local"], counts["deleted_remote"],
                 counts["conflict_local"] + counts["conflict_remote"], counts["errors"],
             )
+        suffix = ""
+        if not has_changes and not counts["errors"]:
+            if counts["skipped"]:
+                suffix = " — изменений нет (часть файлов пропущена по лимиту)"
+            else:
+                suffix = " — изменений нет"
+        log.info(
+            "Проверка целостности [%s]: файлов %d, по метаданным %d, "
+            "по MD5 %d, расхождений %d%s",
+            m.local, len(rels), snap.checked_meta, snap.checked_md5,
+            snap.md5_mismatches, suffix,
+        )
+        self.status.update(
+            phase="reconcile_done", activity="Сверка завершена",
+            reason="изменений нет" if not has_changes and not counts["errors"] else "",
+            active_threads=0, target_threads=0, active_uploads=0,
+            active_downloads=0, active_deletes=0,
+        )
         return counts
 
     def _sync_one(
@@ -547,6 +706,7 @@ class SyncEngine:
             l_changed = self._local_changed(l, s)
             r_changed = self._remote_changed(r, s)
             if not l_changed and not r_changed:
+                self.status.add_integrity(meta=1)
                 return "none"
             if l_changed and not r_changed:
                 return "uploaded" if self._push(key, base, l) else "skipped"
