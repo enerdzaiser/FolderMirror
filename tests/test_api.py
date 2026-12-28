@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -288,6 +289,21 @@ class ApiClientTests(unittest.TestCase):
         after = sum(1 for method, path in self.store.requests
                     if path == "/v1/disk")
         self.assertEqual(before, after)
+
+    def test_concurrent_uploads(self):
+        c = self.client
+        c.ensure_dir("disk:/Concurrent/Sub")
+        jobs = []
+        for i in range(8):
+            src = self.tmp_path / f"f{i}.txt"
+            src.write_bytes(f"data-{i}".encode())
+            jobs.append((src, f"disk:/Concurrent/Sub/f{i}.txt"))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda job: c.upload_file(job[0], job[1]), jobs))
+        for i in range(8):
+            meta = c.get_meta(f"disk:/Concurrent/Sub/f{i}.txt")
+            self.assertIsNotNone(meta)
+            self.assertEqual(meta["size"], len(f"data-{i}".encode()))
 
     def test_not_found_and_auth_error(self):
         with self.assertRaises(NotFoundError):

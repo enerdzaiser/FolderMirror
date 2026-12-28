@@ -53,6 +53,7 @@ class Config:
     poll_interval: float = 20.0
     stable_wait: float = 1.5
     max_upload_size_mb: float = 0.0  # 0 = без ограничения
+    parallel_workers: int = 4  # одновременных загрузок/скачиваний (1 = без параллельности)
     log_file: str = "foldermirror.log"
     state_file: str = "state.db"
     minimize_on_start: bool = True  # при запуске сразу в трей и старт синхронизации
@@ -94,6 +95,7 @@ def save_config(cfg: Config, path: Path = DEFAULT_CONFIG_PATH) -> None:
         "poll_interval": cfg.poll_interval,
         "stable_wait": cfg.stable_wait,
         "max_upload_size_mb": cfg.max_upload_size_mb,
+        "parallel_workers": cfg.parallel_workers,
         "log_file": cfg.log_file,
         "state_file": cfg.state_file,
         "minimize_on_start": cfg.minimize_on_start,

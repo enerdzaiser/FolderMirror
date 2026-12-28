@@ -6,7 +6,9 @@ import hashlib
 import logging
 import os
 import shutil
+import threading
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -97,12 +99,21 @@ class SyncEngine:
         self.state = state
         self._max_upload_override = max_upload_mb
         self._ensured_dirs: set[str] = set()
+        self._dir_lock = threading.RLock()
 
     @property
     def max_upload_mb(self) -> float:
         if self._max_upload_override is not None:
             return self._max_upload_override
         return self.cfg.max_upload_size_mb
+
+    @property
+    def parallel_workers(self) -> int:
+        try:
+            value = int(getattr(self.cfg, "parallel_workers", 4))
+        except (TypeError, ValueError):
+            value = 4
+        return max(1, min(value, 16))
 
     # ---------- вспомогательные ----------
     @property
@@ -124,11 +135,12 @@ class SyncEngine:
 
     def _ensure_remote_parent(self, base: str, rel: str) -> None:
         parts = rel.split("/")[:-1]
-        cur = base
-        self._ensure_remote_dir(cur)
-        for part in parts:
-            cur = f"{cur}/{part}"
+        with self._dir_lock:
+            cur = base
             self._ensure_remote_dir(cur)
+            for part in parts:
+                cur = f"{cur}/{part}"
+                self._ensure_remote_dir(cur)
 
     def _ensure_remote_dir(self, path: str) -> None:
         if path in self._ensured_dirs:
@@ -230,6 +242,7 @@ class SyncEngine:
         if self._upload_too_big(local.size, local.rel):
             return False
         remote_path = f"{base}/{local.rel}"
+        md5 = local_md5 or md5_file(local.path, self._cancel_event)
         self._ensure_remote_parent(base, local.rel)
         try:
             self.client.upload_file(local.path, remote_path)
@@ -237,13 +250,13 @@ class SyncEngine:
             if exc.status != 409 or not _looks_like_path_missing(exc):
                 raise
             # Кэш папок устарел (например, папку удалили на Диске) — создаём заново.
-            self._forget_dirs(base)
-            self._ensure_remote_parent(base, local.rel)
+            with self._dir_lock:
+                self._forget_dirs(base)
+                self._ensure_remote_parent(base, local.rel)
             self.client.upload_file(local.path, remote_path)
-        meta = self.client.get_meta(remote_path) or {}
-        md5 = local_md5 or md5_file(local.path, self._cancel_event)
-        self._record(key, local.rel, local.path,
-                     meta.get("md5") or md5, meta.get("modified"), md5)
+        # MD5 загруженного файла совпадает с локальным, поэтому лишний
+        # запрос метаданных после каждой загрузки не нужен.
+        self._record(key, local.rel, local.path, md5, None, md5)
         log.info("Загружено на Диск: %s", local.rel)
         return True
 
@@ -335,33 +348,79 @@ class SyncEngine:
         return "conflict_remote"
 
     # ---------- основной проход ----------
+    def _sync_one_safe(self, key: str, base: str, local_root: Path, rel: str,
+                       local: dict[str, LocalFile], remote: dict[str, RemoteFile],
+                       saved: dict[str, dict[str, Any]]) -> str:
+        return self._sync_one(key, base, local_root, rel,
+                              local.get(rel), remote.get(rel), saved.get(rel))
+
     def reconcile(self, m: FolderMapping) -> Counter:
         local_root = Path(os.path.abspath(os.path.expanduser(m.local)))
         base = self._remote_base(m)
         key = self.mapping_key(m)
         counts: Counter = Counter()
 
-        self._forget_dirs(base)
+        with self._dir_lock:
+            self._forget_dirs(base)
         local = self._scan_local(local_root)
         remote = self._scan_remote(base)
         saved = self.state.all_for(key)
+        rels = sorted(set(local) | set(remote) | set(saved))
+        workers = self.parallel_workers
 
-        for rel in sorted(set(local) | set(remote) | set(saved)):
-            self._check_cancelled()
-            try:
-                action = self._sync_one(key, base, local_root, rel,
-                                        local.get(rel), remote.get(rel),
-                                        saved.get(rel))
-                counts[action] += 1
-            except SyncCancelled:
-                raise
-            except DiskApiError as exc:
-                counts["errors"] += 1
-                log.error("Ошибка синхронизации %s: %s", rel, exc)
-                log.debug("Подробности ошибки %s", rel, exc_info=True)
-            except Exception as exc:  # noqa: BLE001 - один файл не должен ронять проход
-                counts["errors"] += 1
-                log.exception("Ошибка синхронизации %s: %s", rel, exc)
+        if workers <= 1 or len(rels) <= 1:
+            for rel in rels:
+                self._check_cancelled()
+                try:
+                    action = self._sync_one(key, base, local_root, rel,
+                                            local.get(rel), remote.get(rel),
+                                            saved.get(rel))
+                    counts[action] += 1
+                except SyncCancelled:
+                    raise
+                except DiskApiError as exc:
+                    counts["errors"] += 1
+                    log.error("Ошибка синхронизации %s: %s", rel, exc)
+                    log.debug("Подробности ошибки %s", rel, exc_info=True)
+                except Exception as exc:  # noqa: BLE001 - один файл не должен ронять проход
+                    counts["errors"] += 1
+                    log.exception("Ошибка синхронизации %s: %s", rel, exc)
+        else:
+            cancelled = False
+            with ThreadPoolExecutor(max_workers=workers,
+                                    thread_name_prefix="FolderMirrorSync") as executor:
+                futures = {}
+                for rel in rels:
+                    if self._cancel_event is not None and self._cancel_event.is_set():
+                        cancelled = True
+                        break
+                    fut = executor.submit(self._sync_one_safe, key, base, local_root,
+                                          rel, local, remote, saved)
+                    futures[fut] = rel
+                if not cancelled:
+                    for fut in as_completed(futures):
+                        rel = futures[fut]
+                        try:
+                            action = fut.result()
+                        except SyncCancelled:
+                            cancelled = True
+                            for pending in futures:
+                                pending.cancel()
+                            break
+                        except DiskApiError as exc:
+                            counts["errors"] += 1
+                            log.error("Ошибка синхронизации %s: %s", rel, exc)
+                            log.debug("Подробности ошибки %s", rel, exc_info=True)
+                        except Exception as exc:  # noqa: BLE001
+                            counts["errors"] += 1
+                            log.exception("Ошибка синхронизации %s: %s", rel, exc)
+                        else:
+                            counts[action] += 1
+                else:
+                    for pending in futures:
+                        pending.cancel()
+            if cancelled:
+                raise SyncCancelled("Синхронизация остановлена")
 
         if any(counts[k] for k in ("uploaded", "downloaded", "deleted_local",
                                    "deleted_remote", "conflict_local", "conflict_remote")):

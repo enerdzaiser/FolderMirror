@@ -6,6 +6,7 @@ import hashlib
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timezone
@@ -31,6 +32,7 @@ class FakeDiskClient:
         self.files: dict[str, dict] = {}
         self.dirs: set[str] = set()
         self._clock = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        self._lock = threading.RLock()
 
     def _next_ts(self) -> str:
         self._clock = self._clock.replace(second=self._clock.second + 1) if self._clock.second < 59 \
@@ -44,72 +46,80 @@ class FakeDiskClient:
         return path.rsplit("/", 1)[-1]
 
     def put_remote(self, path: str, data: bytes, modified: str | None = None) -> None:
-        self.files[path] = {
-            "data": data,
-            "md5": _md5(data),
-            "modified": modified or self._next_ts(),
-        }
-        parent = self._parent(path)
-        while parent.startswith("disk:"):
-            self.dirs.add(parent)
-            if parent == "disk:":
-                break
-            parent = self._parent(parent)
+        with self._lock:
+            self.files[path] = {
+                "data": data,
+                "md5": _md5(data),
+                "modified": modified or self._next_ts(),
+            }
+            parent = self._parent(path)
+            while parent.startswith("disk:"):
+                self.dirs.add(parent)
+                if parent == "disk:":
+                    break
+                parent = self._parent(parent)
 
     # --- интерфейс YandexDiskClient ---
     def get_meta(self, path: str):
-        if path in self.files:
-            f = self.files[path]
-            return {"name": self._name(path), "path": path, "type": "file",
-                    "size": len(f["data"]), "md5": f["md5"], "modified": f["modified"]}
-        if path in self.dirs:
-            return {"name": self._name(path), "path": path, "type": "dir"}
-        return None
+        with self._lock:
+            if path in self.files:
+                f = self.files[path]
+                return {"name": self._name(path), "path": path, "type": "file",
+                        "size": len(f["data"]), "md5": f["md5"], "modified": f["modified"]}
+            if path in self.dirs:
+                return {"name": self._name(path), "path": path, "type": "dir"}
+            return None
 
     def list_dir(self, path: str):
         prefix = path.rstrip("/") + "/"
         entries: dict[str, dict] = {}
-        for fpath, f in self.files.items():
-            if fpath.startswith(prefix):
-                rest = fpath[len(prefix):]
-                if "/" not in rest:
-                    entries[rest] = {"name": rest, "path": fpath, "type": "file",
-                                     "size": len(f["data"]), "md5": f["md5"],
-                                     "modified": f["modified"]}
-        for d in self.dirs:
-            if d.startswith(prefix):
-                rest = d[len(prefix):]
-                if rest and "/" not in rest and rest not in entries:
-                    entries[rest] = {"name": rest, "path": d, "type": "dir"}
+        with self._lock:
+            for fpath, f in self.files.items():
+                if fpath.startswith(prefix):
+                    rest = fpath[len(prefix):]
+                    if "/" not in rest:
+                        entries[rest] = {"name": rest, "path": fpath, "type": "file",
+                                         "size": len(f["data"]), "md5": f["md5"],
+                                         "modified": f["modified"]}
+            for d in self.dirs:
+                if d.startswith(prefix):
+                    rest = d[len(prefix):]
+                    if rest and "/" not in rest and rest not in entries:
+                        entries[rest] = {"name": rest, "path": d, "type": "dir"}
         return list(entries.values())
 
     def ensure_dir(self, path: str) -> None:
-        cur = path
-        while cur.startswith("disk:"):
-            self.dirs.add(cur)
-            if cur == "disk:":
-                break
-            cur = self._parent(cur)
+        with self._lock:
+            cur = path
+            while cur.startswith("disk:"):
+                self.dirs.add(cur)
+                if cur == "disk:":
+                    break
+                cur = self._parent(cur)
 
     def upload_file(self, local_path: Path, remote_path: str) -> None:
-        assert remote_path in self.files or self._parent(remote_path) in self.dirs, (
-            f"нет родительской папки для {remote_path}"
-        )
+        with self._lock:
+            assert remote_path in self.files or self._parent(remote_path) in self.dirs, (
+                f"нет родительской папки для {remote_path}"
+            )
         self.put_remote(remote_path, Path(local_path).read_bytes())
 
     def download_file(self, remote_path: str, local_path: Path) -> None:
-        if remote_path not in self.files:
-            raise NotFoundError(404, "not found")
+        with self._lock:
+            if remote_path not in self.files:
+                raise NotFoundError(404, "not found")
+            data = self.files[remote_path]["data"]
         local_path = Path(local_path)
         local_path.parent.mkdir(parents=True, exist_ok=True)
-        local_path.write_bytes(self.files[remote_path]["data"])
+        local_path.write_bytes(data)
 
     def delete(self, path: str, permanently: bool = True) -> None:
-        self.files.pop(path, None)
-        for f in [p for p in self.files if p.startswith(path + "/")]:
-            self.files.pop(f, None)
-        for d in [d for d in self.dirs if d == path or d.startswith(path + "/")]:
-            self.dirs.discard(d)
+        with self._lock:
+            self.files.pop(path, None)
+            for f in [p for p in self.files if p.startswith(path + "/")]:
+                self.files.pop(f, None)
+            for d in [d for d in self.dirs if d == path or d.startswith(path + "/")]:
+                self.dirs.discard(d)
 
 
 class SyncEngineTests(unittest.TestCase):
@@ -303,7 +313,35 @@ class SyncEngineTests(unittest.TestCase):
         self.assertEqual(self.remote.files[f"{self.base}/deep/sub/a.txt"]["data"],
                          b"v2 after dir delete")
 
+    def test_parallel_uploads_run_concurrently(self):
+        self.cfg.parallel_workers = 3
+        for i in range(3):
+            self.write_local(f"p{i}.txt", b"parallel")
+        barrier = threading.Barrier(3, timeout=3)
+        original_upload = self.remote.upload_file
+
+        def slow_upload(local_path: Path, remote_path: str) -> None:
+            barrier.wait()  # все 3 потока должны дойти сюда одновременно
+            time.sleep(0.05)
+            original_upload(local_path, remote_path)
+
+        self.remote.upload_file = slow_upload  # type: ignore[method-assign]
+        counts = self.reconcile()
+        self.assertEqual(counts["uploaded"], 3, counts)
+        self.assertEqual(counts["errors"], 0, counts)
+        for i in range(3):
+            self.assertIn(f"{self.base}/p{i}.txt", self.remote.files)
+
+    def test_parallel_workers_setting_is_clamped(self):
+        self.cfg.parallel_workers = 0
+        self.assertEqual(self.engine.parallel_workers, 1)
+        self.cfg.parallel_workers = 100
+        self.assertEqual(self.engine.parallel_workers, 16)
+        self.cfg.parallel_workers = "bad"  # type: ignore[assignment]
+        self.assertEqual(self.engine.parallel_workers, 4)
+
     def test_cancel_stops_reconcile_after_current_file(self):
+        self.cfg.parallel_workers = 1
         self.write_local("a.txt", b"1")
         self.write_local("b.txt", b"2")
         calls: list[str] = []
