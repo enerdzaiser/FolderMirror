@@ -1,0 +1,434 @@
+"""Движок двусторонней синхронизации локальных папок с Яндекс Диском."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import shutil
+from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .api import (
+    DiskApiError,
+    SyncCancelled,
+    YandexDiskClient,
+    _looks_like_path_missing,
+)
+from .config import Config, FolderMapping
+from .state import StateStore
+
+log = logging.getLogger(__name__)
+
+CHUNK = 1024 * 256
+
+
+@dataclass
+class LocalFile:
+    rel: str
+    path: Path
+    size: int
+    mtime_ns: int
+
+
+@dataclass
+class RemoteFile:
+    rel: str
+    size: int
+    md5: str | None
+    modified: str | None
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def parse_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def md5_file(path: Path, cancel_event: Any = None) -> str | None:
+    h = hashlib.md5()
+    try:
+        with path.open("rb") as fh:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise SyncCancelled("Синхронизация остановлена")
+                chunk = fh.read(CHUNK)
+                if not chunk:
+                    break
+                h.update(chunk)
+    except OSError as exc:
+        log.warning("Не удалось прочитать %s: %s", path, exc)
+        return None
+    return h.hexdigest()
+
+
+def conflict_rel(rel: str, when: datetime | None = None) -> str:
+    when = when or datetime.now()
+    p = Path(rel)
+    stamp = when.strftime("%Y-%m-%d %H-%M-%S")
+    name = f"{p.stem} (конфликт {stamp}){p.suffix}"
+    parent = p.parent.as_posix()
+    return name if parent in ("", ".") else f"{parent}/{name}"
+
+
+class SyncEngine:
+    def __init__(
+        self,
+        cfg: Config,
+        client: YandexDiskClient,
+        state: StateStore,
+        max_upload_mb: float | None = None,
+    ):
+        self.cfg = cfg
+        self.client = client
+        self.state = state
+        self._max_upload_override = max_upload_mb
+        self._ensured_dirs: set[str] = set()
+
+    @property
+    def max_upload_mb(self) -> float:
+        if self._max_upload_override is not None:
+            return self._max_upload_override
+        return self.cfg.max_upload_size_mb
+
+    # ---------- вспомогательные ----------
+    @property
+    def _cancel_event(self) -> Any:
+        return getattr(self.client, "cancel_event", None)
+
+    def _check_cancelled(self) -> None:
+        ev = self._cancel_event
+        if ev is not None and ev.is_set():
+            raise SyncCancelled("Синхронизация остановлена")
+
+    @staticmethod
+    def mapping_key(m: FolderMapping) -> str:
+        local = os.path.normcase(os.path.abspath(os.path.expanduser(m.local)))
+        return f"{local}|{m.remote.strip('/')}"
+
+    def _remote_base(self, m: FolderMapping) -> str:
+        return self.cfg.remote_for(m)
+
+    def _ensure_remote_parent(self, base: str, rel: str) -> None:
+        parts = rel.split("/")[:-1]
+        cur = base
+        self._ensure_remote_dir(cur)
+        for part in parts:
+            cur = f"{cur}/{part}"
+            self._ensure_remote_dir(cur)
+
+    def _ensure_remote_dir(self, path: str) -> None:
+        if path in self._ensured_dirs:
+            return
+        self._check_cancelled()
+        self.client.ensure_dir(path)
+        self._ensured_dirs.add(path)
+
+    def _forget_dirs(self, base: str) -> None:
+        """Сбросить кэш созданных папок под base (например, после удаления на Диске)."""
+        base = base.rstrip("/")
+        prefix = base + "/"
+        self._ensured_dirs = {
+            p for p in self._ensured_dirs if not (p == base or p.startswith(prefix))
+        }
+
+    def _upload_too_big(self, size: int, rel: str) -> bool:
+        if self.max_upload_mb and size > self.max_upload_mb * 1024 * 1024:
+            log.warning(
+                "Пропуск %s: размер %.2f МБ больше лимита %.2f МБ",
+                rel, size / (1024 * 1024), self.max_upload_mb,
+            )
+            return True
+        return False
+
+    # ---------- сканирование ----------
+    def _scan_local(self, root: Path) -> dict[str, LocalFile]:
+        result: dict[str, LocalFile] = {}
+        if not root.exists():
+            log.error("Локальная папка не найдена: %s", root)
+            return result
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            self._check_cancelled()
+            cur = Path(dirpath)
+            rel_dir = cur.relative_to(root).as_posix()
+            rel_dir = "" if rel_dir == "." else rel_dir
+
+            kept_dirs = []
+            for d in dirnames:
+                rel = f"{rel_dir}/{d}" if rel_dir else d
+                if self.cfg.is_excluded(rel, True):
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
+
+            for fname in filenames:
+                rel = f"{rel_dir}/{fname}" if rel_dir else fname
+                if self.cfg.is_excluded(rel, False):
+                    continue
+                path = cur / fname
+                try:
+                    st = path.stat()
+                except OSError:
+                    continue
+                if not path.is_file():
+                    continue
+                result[rel] = LocalFile(rel=rel, path=path, size=st.st_size,
+                                        mtime_ns=st.st_mtime_ns)
+        return result
+
+    def _scan_remote(self, base: str) -> dict[str, RemoteFile]:
+        result: dict[str, RemoteFile] = {}
+
+        def walk(rel_dir: str) -> None:
+            path = f"{base}/{rel_dir}" if rel_dir else base
+            for item in self.client.list_dir(path):
+                name = item.get("name") or ""
+                rel = f"{rel_dir}/{name}" if rel_dir else name
+                if not name:
+                    continue
+                if item.get("type") == "dir":
+                    if not self.cfg.is_excluded(rel, True):
+                        walk(rel)
+                elif item.get("type") == "file":
+                    if self.cfg.is_excluded(rel, False):
+                        continue
+                    result[rel] = RemoteFile(
+                        rel=rel,
+                        size=int(item.get("size") or 0),
+                        md5=(item.get("md5") or None),
+                        modified=item.get("modified"),
+                    )
+
+        walk("")
+        return result
+
+    # ---------- элементарные операции ----------
+    def _record(self, key: str, rel: str, path: Path, remote_md5: str | None,
+                remote_modified: str | None, local_md5: str | None = None) -> None:
+        st = path.stat()
+        md5 = local_md5 or md5_file(path, self._cancel_event)
+        self.state.upsert(
+            key, rel, st.st_size, st.st_mtime_ns, md5,
+            remote_md5 or md5, remote_modified, now_iso(),
+        )
+
+    def _push(self, key: str, base: str, local: LocalFile,
+              local_md5: str | None = None) -> bool:
+        if self._upload_too_big(local.size, local.rel):
+            return False
+        remote_path = f"{base}/{local.rel}"
+        self._ensure_remote_parent(base, local.rel)
+        try:
+            self.client.upload_file(local.path, remote_path)
+        except DiskApiError as exc:
+            if exc.status != 409 or not _looks_like_path_missing(exc):
+                raise
+            # Кэш папок устарел (например, папку удалили на Диске) — создаём заново.
+            self._forget_dirs(base)
+            self._ensure_remote_parent(base, local.rel)
+            self.client.upload_file(local.path, remote_path)
+        meta = self.client.get_meta(remote_path) or {}
+        md5 = local_md5 or md5_file(local.path, self._cancel_event)
+        self._record(key, local.rel, local.path,
+                     meta.get("md5") or md5, meta.get("modified"), md5)
+        log.info("Загружено на Диск: %s", local.rel)
+        return True
+
+    def _pull(self, key: str, base: str, local_root: Path, rel: str,
+              remote: RemoteFile) -> None:
+        target = local_root / Path(rel)
+        self.client.download_file(f"{base}/{rel}", target)
+        self._record(key, rel, target, remote.md5, remote.modified)
+        log.info("Скачано с Диска: %s", rel)
+
+    def _delete_local(self, key: str, local_root: Path, rel: str) -> None:
+        target = local_root / Path(rel)
+        try:
+            target.unlink()
+            log.info("Удалён локально: %s", rel)
+        except FileNotFoundError:
+            pass
+        self.state.delete(key, rel)
+
+    def _delete_remote(self, key: str, base: str, rel: str) -> None:
+        self.client.delete(f"{base}/{rel}")
+        self.state.delete(key, rel)
+        log.info("Удалён на Диске: %s", rel)
+
+    # ---------- сравнение ----------
+    def _same_content(self, local: LocalFile, remote: RemoteFile) -> bool:
+        if local.size != remote.size:
+            return False
+        if not remote.md5:
+            return False
+        return md5_file(local.path, self._cancel_event) == remote.md5.lower()
+
+    @staticmethod
+    def _remote_changed(remote: RemoteFile, st: dict[str, Any]) -> bool:
+        if remote.md5 and st.get("remote_md5"):
+            return remote.md5.lower() != str(st["remote_md5"]).lower()
+        if remote.modified and st.get("remote_modified"):
+            return remote.modified != st["remote_modified"]
+        return remote.size != int(st["local_size"])
+
+    @staticmethod
+    def _local_changed(local: LocalFile, st: dict[str, Any]) -> bool:
+        return (
+            local.size != int(st["local_size"])
+            or local.mtime_ns != int(st["local_mtime"])
+        )
+
+    # ---------- конфликты ----------
+    def _conflict(self, key: str, base: str, local_root: Path, local: LocalFile,
+                  remote: RemoteFile) -> str:
+        policy = self.cfg.conflict_policy
+        if policy == "local":
+            local_wins = True
+        elif policy == "remote":
+            local_wins = False
+        else:
+            ldt = datetime.fromtimestamp(local.mtime_ns / 1e9, tz=timezone.utc)
+            rdt = parse_dt(remote.modified) or datetime.fromtimestamp(0, tz=timezone.utc)
+            local_wins = ldt >= rdt
+
+        crel = conflict_rel(local.rel)
+        c_local_path = local_root / Path(crel)
+
+        if local_wins:
+            log.warning("Конфликт %s: побеждает локальная версия", local.rel)
+            # сохраняем удалённую версию как конфликтную копию (локально и на Диске)
+            self.client.download_file(f"{base}/{local.rel}", c_local_path)
+            cst = c_local_path.stat()
+            c_local = LocalFile(rel=crel, path=c_local_path, size=cst.st_size,
+                                mtime_ns=cst.st_mtime_ns)
+            if self._push(key, base, c_local):
+                log.info("  сохранена копия удалённой версии: %s", crel)
+            self._push(key, base, local)
+            return "conflict_local"
+
+        log.warning("Конфликт %s: побеждает версия с Диска", local.rel)
+        c_local_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copy2(local.path, c_local_path)
+        except OSError as exc:
+            log.error("Не удалось сохранить конфликтную копию %s: %s", local.rel, exc)
+        else:
+            cst = c_local_path.stat()
+            c_local = LocalFile(rel=crel, path=c_local_path, size=cst.st_size,
+                                mtime_ns=cst.st_mtime_ns)
+            if self._push(key, base, c_local):
+                log.info("  сохранена копия локальной версии: %s", crel)
+        self._pull(key, base, local_root, local.rel, remote)
+        return "conflict_remote"
+
+    # ---------- основной проход ----------
+    def reconcile(self, m: FolderMapping) -> Counter:
+        local_root = Path(os.path.abspath(os.path.expanduser(m.local)))
+        base = self._remote_base(m)
+        key = self.mapping_key(m)
+        counts: Counter = Counter()
+
+        self._forget_dirs(base)
+        local = self._scan_local(local_root)
+        remote = self._scan_remote(base)
+        saved = self.state.all_for(key)
+
+        for rel in sorted(set(local) | set(remote) | set(saved)):
+            self._check_cancelled()
+            try:
+                action = self._sync_one(key, base, local_root, rel,
+                                        local.get(rel), remote.get(rel),
+                                        saved.get(rel))
+                counts[action] += 1
+            except SyncCancelled:
+                raise
+            except DiskApiError as exc:
+                counts["errors"] += 1
+                log.error("Ошибка синхронизации %s: %s", rel, exc)
+                log.debug("Подробности ошибки %s", rel, exc_info=True)
+            except Exception as exc:  # noqa: BLE001 - один файл не должен ронять проход
+                counts["errors"] += 1
+                log.exception("Ошибка синхронизации %s: %s", rel, exc)
+
+        if any(counts[k] for k in ("uploaded", "downloaded", "deleted_local",
+                                   "deleted_remote", "conflict_local", "conflict_remote")):
+            log.info(
+                "Папка %s: загружено %d, скачано %d, удалено(лок./Диск) %d/%d, "
+                "конфликты %d, ошибки %d",
+                m.local, counts["uploaded"], counts["downloaded"],
+                counts["deleted_local"], counts["deleted_remote"],
+                counts["conflict_local"] + counts["conflict_remote"], counts["errors"],
+            )
+        return counts
+
+    def _sync_one(
+        self,
+        key: str,
+        base: str,
+        local_root: Path,
+        rel: str,
+        l: LocalFile | None,
+        r: RemoteFile | None,
+        s: dict[str, Any] | None,
+    ) -> str:
+        # --- оба файла на месте ---
+        if l and r:
+            if s is None:
+                if self._same_content(l, r):
+                    self._record(key, rel, l.path, r.md5, r.modified)
+                    return "none"
+                return self._conflict(key, base, local_root, l, r)
+
+            l_changed = self._local_changed(l, s)
+            r_changed = self._remote_changed(r, s)
+            if not l_changed and not r_changed:
+                return "none"
+            if l_changed and not r_changed:
+                return "uploaded" if self._push(key, base, l) else "skipped"
+            if r_changed and not l_changed:
+                self._pull(key, base, local_root, rel, r)
+                return "downloaded"
+            if self._same_content(l, r):
+                self._record(key, rel, l.path, r.md5, r.modified)
+                return "none"
+            return self._conflict(key, base, local_root, l, r)
+
+        # --- только локально ---
+        if l and not r:
+            if s is None or self._local_changed(l, s):
+                return "uploaded" if self._push(key, base, l) else "skipped"
+            if self.cfg.sync_deletions:
+                self._delete_local(key, local_root, rel)
+                return "deleted_local"
+            return "uploaded" if self._push(key, base, l) else "skipped"
+
+        # --- только на Диске ---
+        if r and not l:
+            if s is None:
+                self._pull(key, base, local_root, rel, r)
+                return "downloaded"
+            if self._remote_changed(r, s):
+                self._pull(key, base, local_root, rel, r)
+                return "downloaded"
+            if self.cfg.sync_deletions:
+                self._delete_remote(key, base, rel)
+                return "deleted_remote"
+            self._pull(key, base, local_root, rel, r)
+            return "downloaded"
+
+        # --- нигде нет, только в состоянии ---
+        self.state.delete(key, rel)
+        return "none"

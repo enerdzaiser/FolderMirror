@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+build/
+dist/
+*.spec
+FolderMirror.exe
+FolderMirrorCLI.exe
+
+# локальные данные (токен, состояние, логи)
+config.json
+state.db
+state.db-*
+*.log
+*.log.*
